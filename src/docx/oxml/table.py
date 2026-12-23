@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from operator import index
-from sys import maxsize
 from typing import TYPE_CHECKING, Callable, cast
 
 from lxml import etree
@@ -181,18 +179,99 @@ class CT_Tbl(BaseOxmlElement):
         """The number of grid columns in this table."""
         return len(self.tblGrid.gridCol_lst)
 
-    _has_span = etree.XPath("boolean(./w:tr/w:tc/w:tcPr/w:gridSpan)", namespaces=nsmap)
+    _spans = etree.XPath("./w:tr/w:tc/w:tcPr/w:gridSpan", namespaces=nsmap)
+    _merges = etree.XPath("./w:tr/w:tc/w:tcPr/w:vMerge", namespaces=nsmap)
+    _regular_start = etree.XPath(
+        "boolean(./w:tr[1]/w:tc[$width]) and not(./w:tr[1]/w:tc/w:tcPr/w:vMerge)",
+        namespaces=nsmap,
+    )
     _tc_at = etree.XPath("(./w:tr/w:tc)[$pos]", namespaces=nsmap)
 
-    def unmerged_tc_at(self, idx: int) -> CT_Tc | None:
-        """Return the cell at a flat grid index or None for general grid resolution."""
-        # Without horizontal spans the XML cells have the same flat indices as
-        # the layout grid. Only a vertical continuation needs an earlier cell.
-        idx = index(idx)
-        if not 0 <= idx <= maxsize or self._has_span(self):
+    _exceptions = etree.XPath(
+        "./w:tr[count(w:tc) != $width or w:tc/w:tcPr/w:gridSpan or w:tc/w:tcPr/w:vMerge]",
+        namespaces=nsmap,
+    )
+
+    def layout_rows(self, width: int) -> tuple[CT_Row | tuple[CT_Tc, ...], ...] | None:
+        """Freeze row positions. Only expand exceptional or very wide rows."""
+        exceptions = set(self._exceptions(self, width=width))
+        rows: list[CT_Row | tuple[CT_Tc, ...]] = []
+        for tr in self.tr_lst:
+            if width <= 64 and tr not in exceptions and len(tr) == width:
+                rows.append(tr)
+                continue
+            cells: list[CT_Tc] = []
+            for tc in tr.tc_lst:
+                span = tc.grid_span
+                if not 1 <= span <= width - len(cells):
+                    return None
+                if tc.vMerge == ST_Merge.CONTINUE:
+                    if not rows:
+                        return None
+                    for _ in range(span):
+                        cells.append(rows[-1][len(cells)])
+                else:
+                    cells.extend([tc] * span)
+            if len(cells) != width:
+                # Original flat offsets can cross physical row boundaries.
+                return None
+            rows.append(tuple(cells))
+        return tuple(rows)
+
+    def live_tc_at(self, idx: int, width: int) -> CT_Tc | None:
+        """Resolve the current grid when the native walker is unavailable."""
+        if not width:
             return None
-        tc = self._tc_at(self, pos=idx + 1)[0]
-        return None if tc.vMerge == ST_Merge.CONTINUE else tc
+        spans = self._spans(self)
+        # With no spans a physical cell has the same index as its grid slot.
+        # Check the first grid width for continuations with no predecessor.
+        if not spans and idx >= 0 and self._regular_start(self, width=width):
+            tc = self._tc_at(self, pos=idx + 1)[0]
+            if tc.vMerge != ST_Merge.CONTINUE:
+                return tc
+
+        # Only record cells with direct markers. Read their properties using
+        # the same accessors as Table._cells, including duplicate-tag behavior.
+        widths: dict[CT_Tc, int] = {}
+        continuing: set[CT_Tc] = set()
+        for marker in spans:
+            tc = marker.getparent().getparent()
+            widths[tc] = tc.grid_span
+        for marker in self._merges(self):
+            tc = marker.getparent().getparent()
+            if tc.vMerge == ST_Merge.CONTINUE:
+                continuing.add(tc)
+        if any(not 1 <= n <= width for n in widths.values()):
+            return None
+
+        def cells():
+            for row in self.iterchildren(qn("w:tr")):
+                yield from row.iterchildren(qn("w:tc"))
+
+        if idx < 0:
+            idx += sum(widths.get(tc, 1) for tc in cells())
+            if idx < 0:
+                return None
+
+        # Each vertical continuation points exactly one grid width back. Only
+        # the slots congruent to idx can influence the requested cell.
+        candidate = None
+        slot = idx % width
+        end = 0
+        for tc in cells():
+            if end < width and tc in continuing:
+                return None
+            end += widths.get(tc, 1)
+            if slot <= idx and slot < end:
+                if tc not in continuing:
+                    candidate = tc
+                slot += width
+            # A continuation anywhere in the first grid width is invalid.
+            if slot > idx and end >= width:
+                return candidate
+        if slot > idx:
+            return candidate
+        raise IndexError("list index out of range")
 
     def iter_tcs(self):
         """Generate each of the `w:tc` elements in this table, left to right and top to

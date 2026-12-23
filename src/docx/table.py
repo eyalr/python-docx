@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterator, cast, overload
+from sys import maxsize
+from typing import TYPE_CHECKING, Iterator, NamedTuple, Protocol, cast, overload
 
 from typing_extensions import TypeAlias
 
@@ -24,6 +25,17 @@ if TYPE_CHECKING:
     )
 
 TableParent: TypeAlias = "Table | _Columns | _Rows"
+
+
+class _Guard(Protocol):
+    @property
+    def valid(self) -> bool: ...
+
+
+class _Layout(NamedTuple):
+    guard: _Guard
+    width: int
+    rows: tuple[CT_Row | tuple[CT_Tc, ...], ...]
 
 
 class Table(StoryChild):
@@ -82,16 +94,46 @@ class Table(StoryChild):
     def autofit(self, value: bool):
         self._tblPr.autofit = value
 
+    @lazyproperty
+    def _layout(self) -> _Layout | None:
+        """One immutable view per Table proxy. Never patch or refresh its slots."""
+        watch = getattr(self._tbl, "_watch_structure", None)
+        if watch is None:
+            return None
+        # Protect row and cell positions (including comments), properties, and
+        # the span/merge markers. Paragraph and run edits leave the view valid.
+        guard = watch((None, None, (b"tcPr",), (b"gridSpan", b"vMerge")))
+        width = self._column_count
+        if width <= 0:
+            return None
+        rows = self._tbl.layout_rows(width)
+        if rows is None or not guard.valid:
+            return None
+        return _Layout(guard, width, rows)
+
     def cell(self, row_idx: int, col_idx: int) -> _Cell:
         """|_Cell| at `row_idx`, `col_idx` intersection.
 
         (0, 0) is the top, left-most cell.
         """
-        cell_idx = col_idx + (row_idx * self._column_count)
-        tc = self._tbl.unmerged_tc_at(cell_idx)
-        if tc is not None:
-            return _Cell(tc, self)
-        return self._cells[cell_idx]
+        layout = self._layout
+        if layout is not None and not layout.guard.valid:
+            layout = None
+        width = self._column_count if layout is None else layout.width
+        idx = col_idx + (row_idx * width)
+        # Leave custom __index__ and overflow errors to the original list lookup.
+        if type(idx) is not int or not -maxsize - 1 <= idx <= maxsize:
+            return self._cells[idx]
+        # Arithmetic above can invoke arbitrary Python code.
+        if layout is not None and layout.guard.valid:
+            row, col = divmod(idx, width)
+            if not -len(layout.rows) <= row < len(layout.rows):
+                raise IndexError("list index out of range")
+            return _Cell(layout.rows[row][col], self)
+        tc = self._tbl.live_tc_at(idx, width)
+        if tc is None:
+            return self._cells[idx]
+        return _Cell(tc, self)
 
     def column_cells(self, column_idx: int) -> list[_Cell]:
         """Sequence of cells in the column at `column_idx` in this table."""
