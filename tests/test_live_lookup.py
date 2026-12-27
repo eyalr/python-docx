@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from typing import cast
+from weakref import ref
 
 import pytest
 from lxml import etree
@@ -9,6 +10,23 @@ from lxml import etree
 from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from docx.oxml.table import CT_Tbl
+from docx.shared import Inches
+
+
+@pytest.fixture
+def layout_builds(monkeypatch):
+    if not hasattr(etree._Element, "_watch_structure"):
+        pytest.skip("lxml has no structural watcher")
+    builds = []
+    build = CT_Tbl.layout_rows
+
+    def record_build(tbl, width):
+        builds.append(width)
+        return build(tbl, width)
+
+    monkeypatch.setattr(CT_Tbl, "layout_rows", record_build)
+    return builds
 
 
 def it_observes_cell_swaps_replacements_and_row_moves_through_an_alias():
@@ -95,3 +113,124 @@ def it_handles_a_custom_index_only_once():
     index = Index()
     assert table.cell(0, cast(int, index))._tc is table._cells[-1]._tc
     assert index.calls == 1
+
+
+def it_reuses_the_layout_again_after_edits_through_an_alias(layout_builds):
+    doc = Document()
+    table = doc.add_table(3, 3)
+    alias = doc.tables[0]
+    assert table.cell(0, 0)._tc is alias.cell(0, 0)._tc
+    assert layout_builds == [3, 3]
+
+    row = alias._tbl.tr_lst[0]
+    for _ in range(3):
+        moved = row.tc_lst[-1]
+        row.insert(0, moved)
+        assert table.cell(0, 0)._tc is moved
+        assert alias.cell(0, 0)._tc is moved
+    # A lookup after every edit should not rebuild the entire layout.
+    assert layout_builds == [3, 3]
+
+    cells = table._cells
+    for idx in range(-len(cells), len(cells)):
+        assert table.cell(1, idx - 3)._tc is cells[idx]._tc
+    assert alias.cell(0, 0)._tc is moved
+    table.cell(0, 0).text = "updated"
+    assert table.cell(0, 0).text == "updated"
+    assert layout_builds == [3, 3, 3, 3]
+
+
+def it_retries_an_unsupported_layout_after_it_is_repaired(layout_builds):
+    table = Document().add_table(2, 3)
+    row = table._tbl.tr_lst[0]
+    removed = row.tc_lst[0]
+    row.remove(removed)
+    for _ in range(2):
+        assert table.cell(1, -1)._tc is table._cells[2]._tc
+    assert layout_builds == [3]
+
+    row.insert(0, removed)
+    for _ in range(3):
+        assert table.cell(0, 0)._tc is removed
+    assert layout_builds == [3, 3]
+
+
+def it_releases_detached_rows_on_the_first_lookup_after_an_edit(layout_builds):
+    table = Document().add_table(3, 3)
+    table.cell(0, 0)
+    removed = table._tbl.tr_lst[0]
+    removed_ref = ref(removed)
+    table._tbl.remove(removed)
+    del removed
+    assert removed_ref() is not None
+
+    assert table.cell(0, 0)._tc is table._tbl.tr_lst[0].tc_lst[0]
+    assert removed_ref() is None
+    assert layout_builds == [3]
+
+
+def it_discards_a_layout_invalidated_during_the_build(layout_builds, monkeypatch):
+    table = Document().add_table(2, 3)
+    before, after = table._tbl.tr_lst
+    build = CT_Tbl.layout_rows
+
+    def build_then_move(tbl, width):
+        rows = build(tbl, width)
+        if len(layout_builds) == 1:
+            tbl.append(before)
+        return rows
+
+    monkeypatch.setattr(CT_Tbl, "layout_rows", build_then_move)
+    assert table.cell(0, 0)._tc is after.tc_lst[0]
+    assert table.cell(0, 0)._tc is after.tc_lst[0]
+    assert table.cell(0, 0)._tc is after.tc_lst[0]
+    assert layout_builds == [3, 3]
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def it_uses_live_width_for_merge_resolution_after_reentrant_index_arithmetic(warm):
+    table = Document().add_table(2, 3)
+    if warm:
+        table.cell(0, 0)
+
+    class RowIndex:
+        calls = 0
+
+        def __mul__(self, old_width):
+            self.calls += 1
+            table.add_column(Inches(1))
+            table._tbl.tr_lst[1].tc_lst[0].vMerge = "continue"
+            # Retain the flat offset computed with the width at call entry.
+            return old_width
+
+    idx = RowIndex()
+    assert table.cell(cast(int, idx), 1)._tc is table._tbl.tr_lst[0].tc_lst[0]
+    assert idx.calls == 1
+
+
+@pytest.mark.parametrize("tag", ["w:tc", "w:tcPr"])
+def it_observes_generic_proxies_until_their_aliases_are_released(tag):
+    table = Document().add_table(2, 3)
+    first = table.cell(0, 0)._tc
+    last = table._tbl.tr_lst[-1].tc_lst[-1]
+    original = last if tag == "w:tc" else last.tcPr
+    raw = etree.Element(qn(tag))
+    original.getparent().replace(original, raw)
+    for _ in range(2):
+        with pytest.raises(AttributeError):
+            table.cell(0, 0)
+    del raw
+    assert table.cell(0, 0)._tc is first
+    if hasattr(etree._Element, "_watch_structure"):
+        assert table._layout is not None and table._layout.rows is not None
+
+
+def it_reports_the_first_invalid_merge_before_a_later_bad_span():
+    table = Document().add_table(2, 3)
+    table.cell(0, 0)
+    table._tbl.tr_lst[0].tc_lst[0].vMerge = "continue"
+    last = table._tbl.tr_lst[-1].tc_lst[-1]
+    last.get_or_add_tcPr().append(OxmlElement("w:gridSpan", {qn("w:val"): "bad"}))
+    for _ in range(3):
+        with pytest.raises(IndexError):
+            table.cell(0, 0)

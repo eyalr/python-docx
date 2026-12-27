@@ -9,7 +9,7 @@ from lxml import etree
 from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT, WD_ROW_HEIGHT_RULE, WD_TABLE_DIRECTION
 from docx.exceptions import InvalidSpanError
 from docx.oxml.ns import nsdecls, nsmap, qn
-from docx.oxml.parser import parse_xml
+from docx.oxml.parser import oxml_parser, parse_xml
 from docx.oxml.shared import CT_DecimalNumber
 from docx.oxml.simpletypes import (
     ST_Merge,
@@ -179,12 +179,10 @@ class CT_Tbl(BaseOxmlElement):
         """The number of grid columns in this table."""
         return len(self.tblGrid.gridCol_lst)
 
+    _layout_markers = (qn("w:gridSpan"), qn("w:vMerge"))
+    _ragged = etree.XPath("./w:tr[count(w:tc) != $width]", namespaces=nsmap)
     _spans = etree.XPath("./w:tr/w:tc/w:tcPr/w:gridSpan", namespaces=nsmap)
     _merges = etree.XPath("./w:tr/w:tc/w:tcPr/w:vMerge", namespaces=nsmap)
-    _regular_start = etree.XPath(
-        "boolean(./w:tr[1]/w:tc[$width]) and not(./w:tr[1]/w:tc/w:tcPr/w:vMerge)",
-        namespaces=nsmap,
-    )
     _tc_at = etree.XPath("(./w:tr/w:tc)[$pos]", namespaces=nsmap)
 
     _exceptions = etree.XPath(
@@ -192,9 +190,34 @@ class CT_Tbl(BaseOxmlElement):
         namespaces=nsmap,
     )
 
+    def layout_types_match(self) -> bool:
+        """Check that current proxies agree with the XML tags the fast paths use.
+
+        Aliases created with generic lxml factories or retained across a tag
+        rename can have a different class until that proxy is released.
+        """
+        check = getattr(self, "_proxy_classes_match", None)
+        if check is not None and self.getroottree().parser is oxml_parser:
+            # Inspect retained aliases without creating extra cell proxies.
+            return check(((b"tr", CT_Row), (b"tc", CT_Tc), (b"tcPr", CT_TcPr)))
+        for row in self.tr_lst:
+            if type(row) is not CT_Row:
+                return False
+            for tc in row.tc_lst:
+                if type(tc) is not CT_Tc:
+                    return False
+                pr = tc.tcPr
+                if pr is not None and type(pr) is not CT_TcPr:
+                    return False
+        return True
+
     def layout_rows(self, width: int) -> tuple[CT_Row | tuple[CT_Tc, ...], ...] | None:
         """Freeze row positions. Only expand exceptional or very wide rows."""
-        exceptions = set(self._exceptions(self, width=width))
+        # An absent tag can often be ruled out by libxml's name dictionary.
+        # A marker inside a nested table merely selects the exact XPath.
+        has_marker = next(self.iter(*self._layout_markers), None) is not None
+        find_exceptions = self._exceptions if has_marker else self._ragged
+        exceptions = set(find_exceptions(self, width=width))
         rows: list[CT_Row | tuple[CT_Tc, ...]] = []
         for tr in self.tr_lst:
             if width <= 64 and tr not in exceptions and len(tr) == width:
@@ -222,19 +245,15 @@ class CT_Tbl(BaseOxmlElement):
         """Resolve the current grid when the native walker is unavailable."""
         if not width:
             return None
-        spans = self._spans(self)
-        # With no spans a physical cell has the same index as its grid slot.
-        # Check the first grid width for continuations with no predecessor.
-        if not spans and idx >= 0 and self._regular_start(self, width=width):
-            tc = self._tc_at(self, pos=idx + 1)[0]
-            if tc.vMerge != ST_Merge.CONTINUE:
-                return tc
+        # A marker anywhere can affect error ordering, even after this index.
+        if idx >= 0 and next(self.iter(*self._layout_markers), None) is None:
+            return self._tc_at(self, pos=idx + 1)[0]
 
         # Only record cells with direct markers. Read their properties using
         # the same accessors as Table._cells, including duplicate-tag behavior.
         widths: dict[CT_Tc, int] = {}
         continuing: set[CT_Tc] = set()
-        for marker in spans:
+        for marker in self._spans(self):
             tc = marker.getparent().getparent()
             widths[tc] = tc.grid_span
         for marker in self._merges(self):

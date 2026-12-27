@@ -10,6 +10,7 @@ from typing_extensions import TypeAlias
 from docx.blkcntnr import BlockItemContainer
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
+from docx.oxml.exceptions import InvalidXmlError
 from docx.oxml.simpletypes import ST_Merge
 from docx.oxml.table import CT_TblGridCol
 from docx.shared import Inches, Parented, StoryChild, lazyproperty
@@ -35,7 +36,8 @@ class _Guard(Protocol):
 class _Layout(NamedTuple):
     guard: _Guard
     width: int
-    rows: tuple[CT_Row | tuple[CT_Tc, ...], ...]
+    rows: tuple[CT_Row | tuple[CT_Tc, ...], ...] | None
+    can_seek: bool
 
 
 class Table(StoryChild):
@@ -45,6 +47,8 @@ class Table(StoryChild):
         super(Table, self).__init__(parent)
         self._element = tbl
         self._tbl = tbl
+        self._layout: _Layout | None = None
+        self._pending_layout_guard: _Guard | None = None
 
     def add_column(self, width: Length):
         """Return a |_Column| object of `width`, newly added rightmost to the table."""
@@ -94,43 +98,72 @@ class Table(StoryChild):
     def autofit(self, value: bool):
         self._tblPr.autofit = value
 
-    @lazyproperty
-    def _layout(self) -> _Layout | None:
-        """One immutable view per Table proxy. Never patch or refresh its slots."""
-        watch = getattr(self._tbl, "_watch_structure", None)
-        if watch is None:
+    def _refresh_layout(self) -> _Layout | None:
+        """Refresh the guarded view once the edited structure has had a live lookup."""
+        pending = self._pending_layout_guard
+        defer = self._layout is not None or (pending is not None and not pending.valid)
+        self._layout = None
+        if pending is None or defer:
+            watch = getattr(self._tbl, "_watch_structure", None)
+            # Protect row and cell positions (including comments), properties,
+            # and span/merge markers. Paragraph and run edits leave the view valid.
+            pending = (
+                None if watch is None else watch((None, None, (b"tcPr",), (b"gridSpan", b"vMerge")))
+            )
+        self._pending_layout_guard = pending if defer else None
+        if defer or pending is None or not pending.valid:
             return None
-        # Protect row and cell positions (including comments), properties, and
-        # the span/merge markers. Paragraph and run edits leave the view valid.
-        guard = watch((None, None, (b"tcPr",), (b"gridSpan", b"vMerge")))
+
         width = self._column_count
-        if width <= 0:
+        can_seek = width > 0 and self._tbl.layout_types_match()
+        try:
+            rows = self._tbl.layout_rows(width) if can_seek else None
+        except (AttributeError, InvalidXmlError, TypeError, ValueError):
+            # Let the original traversal identify the first error in grid order.
+            rows = None
+            can_seek = False
+        if not pending.valid:
             return None
-        rows = self._tbl.layout_rows(width)
-        if rows is None or not guard.valid:
-            return None
-        return _Layout(guard, width, rows)
+        # A ragged grid stays ragged until an edit. An incompatible alias,
+        # however, can disappear without a structural change.
+        layout = _Layout(pending, width, rows, can_seek)
+        if can_seek or not width:
+            self._layout = layout
+        return layout
 
     def cell(self, row_idx: int, col_idx: int) -> _Cell:
         """|_Cell| at `row_idx`, `col_idx` intersection.
 
         (0, 0) is the top, left-most cell.
         """
+        if type(row_idx) is not int or type(col_idx) is not int:
+            # Index arithmetic can edit the table. Let the list lookup read
+            # the current cells after arithmetic, and invoke __index__ once.
+            try:
+                idx = col_idx + (row_idx * self._column_count)
+                return self._cells[idx]
+            finally:
+                layout = self._layout
+                if layout is not None and not layout.guard.valid:
+                    self._layout = None
+
         layout = self._layout
-        if layout is not None and not layout.guard.valid:
-            layout = None
+        if layout is None or not layout.guard.valid:
+            layout = self._refresh_layout()
         width = self._column_count if layout is None else layout.width
         idx = col_idx + (row_idx * width)
-        # Leave custom __index__ and overflow errors to the original list lookup.
-        if type(idx) is not int or not -maxsize - 1 <= idx <= maxsize:
+        if not -maxsize - 1 <= idx <= maxsize:
             return self._cells[idx]
-        # Arithmetic above can invoke arbitrary Python code.
-        if layout is not None and layout.guard.valid:
+        if layout is not None and layout.rows is not None:
             row, col = divmod(idx, width)
             if not -len(layout.rows) <= row < len(layout.rows):
                 raise IndexError("list index out of range")
             return _Cell(layout.rows[row][col], self)
-        tc = self._tbl.live_tc_at(idx, width)
+        can_seek = layout.can_seek if layout is not None else self._tbl.layout_types_match()
+        try:
+            tc = self._tbl.live_tc_at(idx, width) if can_seek else None
+        except (AttributeError, InvalidXmlError, TypeError, ValueError):
+            tc = None
         if tc is None:
             return self._cells[idx]
         return _Cell(tc, self)
