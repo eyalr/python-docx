@@ -10,7 +10,7 @@ from lxml import etree
 from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
-from docx.oxml.table import CT_Tbl
+from docx.oxml.table import CT_Tbl, CT_Tc
 from docx.shared import Inches
 
 
@@ -234,3 +234,106 @@ def it_reports_the_first_invalid_merge_before_a_later_bad_span():
     for _ in range(3):
         with pytest.raises(IndexError):
             table.cell(0, 0)
+
+
+def it_bypasses_a_warmed_layout_for_custom_cell_bindings():
+    from docx.oxml.parser import register_element_cls
+
+    class DoubleWidth(CT_Tc):
+        @property
+        def grid_span(self):
+            return 2
+
+    table = Document().add_table(2, 3)
+    table.cell(0, 0)
+    try:
+        register_element_cls("w:tc", DoubleWidth)
+        assert table.cell(0, 1)._tc is table._cells[1]._tc
+    finally:
+        register_element_cls("w:tc", CT_Tc)
+    assert table.cell(0, 1)._tc is table._cells[1]._tc
+
+
+def it_finds_unmarked_ragged_cells_on_the_first_lookup_after_each_edit(monkeypatch):
+    if not hasattr(etree._Element, "find_unmarked_descendant"):
+        pytest.skip("lxml has no live descendant lookup")
+    table = Document().add_table(3, 3)
+    table.cell(0, 0)
+    row = table._tbl.tr_lst[0]
+    row.remove(row.tc_lst[-1])
+
+    def unexpected_live_lookup(*args, **kwargs):
+        pytest.fail("an unmarked table should use the fused walk")
+
+    monkeypatch.setattr(CT_Tbl, "live_tc_at", unexpected_live_lookup)
+    for index in range(-9, 9):
+        row.insert(0, row.tc_lst[-1])
+        if -8 <= index < 8:
+            assert table.cell(0, index)._tc is table._cells[index]._tc
+        else:
+            with pytest.raises(IndexError, match="list index out of range"):
+                table.cell(0, index)
+
+
+def it_recovers_when_a_foreign_span_proxy_is_released_without_an_xml_edit():
+    from docx.oxml.ns import nsmap
+    from docx.oxml.shared import CT_DecimalNumber
+
+    class DoubleSpan(CT_DecimalNumber):
+        @property
+        def val(self):
+            return 2
+
+    table = Document().add_table(2, 3)
+    first, second, _ = table._tbl.tr_lst[0].tc_lst
+    parser = etree.XMLParser()
+    lookup = etree.ElementNamespaceClassLookup()
+    lookup.get_namespace(nsmap["w"])["gridSpan"] = DoubleSpan
+    parser.set_element_class_lookup(lookup)
+    span = parser.makeelement(qn("w:gridSpan"), {qn("w:val"): "1"})
+    first.get_or_add_tcPr().append(span)
+    assert table.cell(0, 1)._tc is first
+    del span
+    assert table.cell(0, 1)._tc is second
+    if hasattr(etree._Element, "_watch_structure"):
+        assert table._layout is not None and table._layout.rows is not None
+
+
+def it_rechecks_classes_when_a_warmed_table_moves_to_a_different_parser():
+    from docx.oxml.ns import nsmap
+    from docx.oxml.parser import element_class_lookup
+
+    class DoubleWidth(CT_Tc):
+        @property
+        def grid_span(self):
+            return 2
+
+    table = Document().add_table(2, 3)
+    table.cell(0, 0)
+    parser = etree.XMLParser()
+    lookup = etree.ElementNamespaceClassLookup(fallback=element_class_lookup)
+    lookup.get_namespace(nsmap["w"])["tc"] = DoubleWidth
+    parser.set_element_class_lookup(lookup)
+    destination = etree.fromstring(b"<destination/>", parser)
+    destination.append(table._tbl)
+    assert table.cell(0, 1)._tc is table._cells[1]._tc
+
+
+@pytest.mark.parametrize("index", [0, False])
+def it_releases_cached_rows_before_resolving_a_custom_row_class(index):
+    from docx.oxml.parser import register_element_cls
+    from docx.oxml.table import CT_Row
+
+    class ReversedRow(CT_Row):
+        @property
+        def tc_lst(self):
+            return super().tc_lst[::-1]
+
+    table = Document().add_table(2, 3)
+    table.cell(0, 0)
+    last = table._tbl.tr_lst[0].tc_lst[-1]
+    try:
+        register_element_cls("w:tr", ReversedRow)
+        assert table.cell(index, 0)._tc is last
+    finally:
+        register_element_cls("w:tr", CT_Row)

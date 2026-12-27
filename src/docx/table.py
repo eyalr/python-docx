@@ -10,15 +10,16 @@ from typing_extensions import TypeAlias
 from docx.blkcntnr import BlockItemContainer
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
+from docx.oxml import parser
 from docx.oxml.exceptions import InvalidXmlError
 from docx.oxml.simpletypes import ST_Merge
-from docx.oxml.table import CT_TblGridCol
+from docx.oxml.table import CT_Row, CT_Tbl, CT_TblGrid, CT_TblGridCol, CT_Tc
 from docx.shared import Inches, Parented, StoryChild, lazyproperty
 
 if TYPE_CHECKING:
     import docx.types as t
     from docx.enum.table import WD_ROW_HEIGHT_RULE, WD_TABLE_ALIGNMENT, WD_TABLE_DIRECTION
-    from docx.oxml.table import CT_Row, CT_Tbl, CT_TblPr, CT_Tc
+    from docx.oxml.table import CT_TblPr
     from docx.shared import Length
     from docx.styles.style import (
         ParagraphStyle,
@@ -35,6 +36,7 @@ class _Guard(Protocol):
 
 class _Layout(NamedTuple):
     guard: _Guard
+    bindings: object
     width: int
     rows: tuple[CT_Row | tuple[CT_Tc, ...], ...] | None
     can_seek: bool
@@ -98,7 +100,7 @@ class Table(StoryChild):
     def autofit(self, value: bool):
         self._tblPr.autofit = value
 
-    def _refresh_layout(self) -> _Layout | None:
+    def _refresh_layout(self, bindings: object) -> _Layout | None:
         """Refresh the guarded view once the edited structure has had a live lookup."""
         pending = self._pending_layout_guard
         defer = self._layout is not None or (pending is not None and not pending.valid)
@@ -126,7 +128,7 @@ class Table(StoryChild):
             return None
         # A ragged grid stays ragged until an edit. An incompatible alias,
         # however, can disappear without a structural change.
-        layout = _Layout(pending, width, rows, can_seek)
+        layout = _Layout(pending, bindings, width, rows, can_seek)
         if can_seek or not width:
             self._layout = layout
         return layout
@@ -141,15 +143,42 @@ class Table(StoryChild):
             # the current cells after arithmetic, and invoke __index__ once.
             try:
                 idx = col_idx + (row_idx * self._column_count)
+                if self._layout is not None and (
+                    not self._layout.guard.valid
+                    or self._layout.bindings is not parser._table_bindings_epoch
+                ):
+                    self._layout = None
                 return self._cells[idx]
             finally:
                 layout = self._layout
-                if layout is not None and not layout.guard.valid:
+                if layout is not None and (
+                    not layout.guard.valid or layout.bindings is not parser._table_bindings_epoch
+                ):
                     self._layout = None
 
+        bindings = parser._table_bindings_epoch
         layout = self._layout
-        if layout is None or not layout.guard.valid:
-            layout = self._refresh_layout()
+        if layout is None or layout.bindings is not bindings or not layout.guard.valid:
+            if (
+                bindings is None
+                or type(self._tbl) is not CT_Tbl
+                or self._tbl.getroottree().parser is not parser.oxml_parser
+                or type(self._tbl.tblGrid) is not CT_TblGrid
+            ):
+                # Release both references before the parser creates new row
+                # proxies. A live proxy keeps the class it was created with.
+                self._layout = layout = None
+                idx = col_idx + (row_idx * self._column_count)
+                return self._cells[idx]
+            layout = self._refresh_layout(bindings)
+        elif (
+            (rows := layout.rows) is not None
+            and 0 <= col_idx < layout.width
+            and 0 <= row_idx < len(rows)
+        ):
+            # In-bounds coordinates need no flat-index arithmetic. Preserve
+            # the original wrapping and overflow behavior for all other inputs.
+            return _Cell(rows[row_idx][col_idx], self)
         width = self._column_count if layout is None else layout.width
         idx = col_idx + (row_idx * width)
         if not -maxsize - 1 <= idx <= maxsize:
@@ -159,9 +188,11 @@ class Table(StoryChild):
             if not -len(layout.rows) <= row < len(layout.rows):
                 raise IndexError("list index out of range")
             return _Cell(layout.rows[row][col], self)
-        can_seek = layout.can_seek if layout is not None else self._tbl.layout_types_match()
         try:
-            tc = self._tbl.live_tc_at(idx, width) if can_seek else None
+            if layout is not None:
+                tc = self._tbl.live_tc_at(idx, width) if layout.can_seek else None
+            else:
+                tc = self._tbl.edited_tc_at(idx, width)
         except (AttributeError, InvalidXmlError, TypeError, ValueError):
             tc = None
         if tc is None:

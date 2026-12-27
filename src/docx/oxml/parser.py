@@ -14,9 +14,35 @@ if TYPE_CHECKING:
     from docx.oxml.xmlchemy import BaseOxmlElement
 
 
-# -- configure XML parser --
 element_class_lookup = etree.ElementNamespaceClassLookup()
-oxml_parser = etree.XMLParser(remove_blank_text=True, resolve_entities=False)
+_table_layout_tags = frozenset(
+    ("w:gridCol", "w:gridSpan", "w:tbl", "w:tblGrid", "w:tc", "w:tcPr", "w:tr", "w:vMerge")
+)
+_standard_table_bindings: dict[str, type] = {}
+_custom_table_bindings: set[str] = set()
+_standard_parser_lookup = True
+_table_bindings_epoch: object | None = object()
+
+
+def _table_bindings_changed() -> None:
+    global _table_bindings_epoch
+    _table_bindings_epoch = (
+        object() if _standard_parser_lookup and not _custom_table_bindings else None
+    )
+
+
+class _OxmlParser(etree.XMLParser):
+    def set_element_class_lookup(self, lookup=None):
+        super().set_element_class_lookup(lookup)
+        if self is oxml_parser:
+            global _standard_parser_lookup
+            standard = lookup is element_class_lookup
+            if standard != _standard_parser_lookup:
+                _standard_parser_lookup = standard
+                _table_bindings_changed()
+
+
+oxml_parser = _OxmlParser(remove_blank_text=True, resolve_entities=False)
 oxml_parser.set_element_class_lookup(element_class_lookup)
 
 
@@ -39,6 +65,15 @@ def register_element_cls(tag: str, cls: Type["BaseOxmlElement"]):
     nspfx, tagroot = tag.split(":")
     namespace = element_class_lookup.get_namespace(nsmap[nspfx])
     namespace[tagroot] = cls
+    if tag in _table_layout_tags:
+        original = _standard_table_bindings.setdefault(tag, cls)
+        was_custom = tag in _custom_table_bindings
+        if cls is original:
+            _custom_table_bindings.discard(tag)
+        else:
+            _custom_table_bindings.add(tag)
+        if was_custom != (tag in _custom_table_bindings):
+            _table_bindings_changed()
 
 
 def OxmlElement(

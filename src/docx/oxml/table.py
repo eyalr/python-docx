@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import repeat
+from operator import is_
 from typing import TYPE_CHECKING, Callable, cast
 
 from lxml import etree
@@ -29,6 +31,8 @@ from docx.oxml.xmlchemy import (
     ZeroOrOne,
 )
 from docx.shared import Emu, Length, Twips
+
+_WORD_NS = nsmap["w"].encode("utf-8")
 
 if TYPE_CHECKING:
     from docx.enum.table import WD_TABLE_ALIGNMENT
@@ -181,9 +185,10 @@ class CT_Tbl(BaseOxmlElement):
 
     _layout_markers = (qn("w:gridSpan"), qn("w:vMerge"))
     _ragged = etree.XPath("./w:tr[count(w:tc) != $width]", namespaces=nsmap)
-    _spans = etree.XPath("./w:tr/w:tc/w:tcPr/w:gridSpan", namespaces=nsmap)
-    _merges = etree.XPath("./w:tr/w:tc/w:tcPr/w:vMerge", namespaces=nsmap)
+    _spans = etree.XPath("./w:tr/w:tc/w:tcPr[1]/w:gridSpan[1]", namespaces=nsmap)
+    _merges = etree.XPath("./w:tr/w:tc/w:tcPr[1]/w:vMerge[1]", namespaces=nsmap)
     _tc_at = etree.XPath("(./w:tr/w:tc)[$pos]", namespaces=nsmap)
+    _physical_cells = etree.XPath("./w:tr/w:tc", namespaces=nsmap)
 
     _exceptions = etree.XPath(
         "./w:tr[count(w:tc) != $width or w:tc/w:tcPr/w:gridSpan or w:tc/w:tcPr/w:vMerge]",
@@ -211,11 +216,53 @@ class CT_Tbl(BaseOxmlElement):
                     return False
         return True
 
+    def edited_tc_at(self, idx: int, width: int) -> CT_Tc | None:
+        """Resolve an edited table directly while the guard is being renewed."""
+        if not width:
+            return None
+        find = getattr(self, "find_unmarked_descendant", None)
+        if find is not None:
+            result = find(
+                idx,
+                _WORD_NS,
+                ((b"tr", CT_Row), (b"tc", CT_Tc)),
+                (b"tcPr", CT_TcPr),
+                (b"gridSpan", b"vMerge"),
+            )
+            if result is NotImplemented:
+                return self.live_tc_at(idx, width, marked=True)
+            return result
+        if hasattr(self, "_watch_structure"):
+            return self.live_tc_at(idx, width) if self.layout_types_match() else None
+        rows = self.iterchildren(qn("w:tr"))
+        if not all(map(is_, map(type, rows), repeat(CT_Row))):
+            return None
+        cells: list[CT_Tc] = self._physical_cells(self)
+        if not all(map(is_, map(type, cells), repeat(CT_Tc))):
+            return None
+        # The filtered iterator checks property proxies without separate child
+        # lookups on every cell. It also checks properties in nested tables.
+        props = self.iter(qn("w:tcPr"))
+        if not all(map(is_, map(type, props), repeat(CT_TcPr))):
+            return None
+        if next(self.iter(*self._layout_markers), None) is None:
+            return cells[idx]
+        return self.live_tc_at(idx, width, cells)
+
     def layout_rows(self, width: int) -> tuple[CT_Row | tuple[CT_Tc, ...], ...] | None:
         """Freeze row positions. Only expand exceptional or very wide rows."""
         # An absent tag can often be ruled out by libxml's name dictionary.
         # A marker inside a nested table merely selects the exact XPath.
         has_marker = next(self.iter(*self._layout_markers), None) is not None
+        # A foreign marker subclass can disappear without an XML edit.
+        # Never cache a value obtained through such a proxy.
+        if has_marker and (
+            any(type(m) is not CT_DecimalNumber for m in self._spans(self))
+            or any(type(m) is not CT_VMerge for m in self._merges(self))
+        ):
+            # A class mismatch is transient. Signal the caller to retry on
+            # the next read instead of caching this as a ragged grid.
+            raise TypeError("nonstandard table marker class")
         find_exceptions = self._exceptions if has_marker else self._ragged
         exceptions = set(find_exceptions(self, width=width))
         rows: list[CT_Row | tuple[CT_Tc, ...]] = []
@@ -241,29 +288,48 @@ class CT_Tbl(BaseOxmlElement):
             rows.append(tuple(cells))
         return tuple(rows)
 
-    def live_tc_at(self, idx: int, width: int) -> CT_Tc | None:
-        """Resolve the current grid when the native walker is unavailable."""
+    def live_tc_at(
+        self,
+        idx: int,
+        width: int,
+        physical_cells: list[CT_Tc] | None = None,
+        *,
+        marked: bool = False,
+    ) -> CT_Tc | None:
+        """Resolve the current grid from verified element types."""
         if not width:
             return None
         # A marker anywhere can affect error ordering, even after this index.
-        if idx >= 0 and next(self.iter(*self._layout_markers), None) is None:
+        if (
+            not marked
+            and physical_cells is None
+            and idx >= 0
+            and next(self.iter(*self._layout_markers), None) is None
+        ):
             return self._tc_at(self, pos=idx + 1)[0]
 
-        # Only record cells with direct markers. Read their properties using
-        # the same accessors as Table._cells, including duplicate-tag behavior.
+        # Only the first property container and first marker affect accessors.
+        # Read marker values through the same descriptors as Table._cells.
         widths: dict[CT_Tc, int] = {}
         continuing: set[CT_Tc] = set()
         for marker in self._spans(self):
+            if type(marker) is not CT_DecimalNumber:
+                return None
             tc = marker.getparent().getparent()
-            widths[tc] = tc.grid_span
+            widths[tc] = marker.val
         for marker in self._merges(self):
+            if type(marker) is not CT_VMerge:
+                return None
             tc = marker.getparent().getparent()
-            if tc.vMerge == ST_Merge.CONTINUE:
+            if marker.val == ST_Merge.CONTINUE:
                 continuing.add(tc)
         if any(not 1 <= n <= width for n in widths.values()):
             return None
 
         def cells():
+            if physical_cells is not None:
+                yield from physical_cells
+                return
             for row in self.iterchildren(qn("w:tr")):
                 yield from row.iterchildren(qn("w:tc"))
 
