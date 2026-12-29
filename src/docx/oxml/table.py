@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from itertools import repeat
 from operator import is_
+from threading import local
 from typing import TYPE_CHECKING, Callable, cast
 
 from lxml import etree
@@ -32,6 +33,7 @@ from docx.oxml.xmlchemy import (
 )
 from docx.shared import Emu, Length, Twips
 
+_CELL_NS = {"w": nsmap["w"]}
 _WORD_NS = nsmap["w"].encode("utf-8")
 
 if TYPE_CHECKING:
@@ -149,6 +151,24 @@ class CT_Row(BaseOxmlElement):
         return CT_Tc.new()
 
 
+class _CellXPath(local):
+    """Reuse compiled expressions per thread because lxml locks each evaluator during use."""
+
+    def __init__(self) -> None:
+        self.ragged = etree.XPath("./w:tr[count(w:tc) != $width]", namespaces=_CELL_NS)
+        self.spans = etree.XPath("./w:tr/w:tc/w:tcPr[1]/w:gridSpan[1]", namespaces=_CELL_NS)
+        self.merges = etree.XPath("./w:tr/w:tc/w:tcPr[1]/w:vMerge[1]", namespaces=_CELL_NS)
+        self.tc_at = etree.XPath("(./w:tr/w:tc)[$pos]", namespaces=_CELL_NS)
+        self.physical_cells = etree.XPath("./w:tr/w:tc", namespaces=_CELL_NS)
+        self.exceptions = etree.XPath(
+            "./w:tr[count(w:tc) != $width or w:tc/w:tcPr/w:gridSpan or w:tc/w:tcPr/w:vMerge]",
+            namespaces=_CELL_NS,
+        )
+
+
+_cell_xpath = _CellXPath()
+
+
 class CT_Tbl(BaseOxmlElement):
     """``<w:tbl>`` element."""
 
@@ -184,16 +204,6 @@ class CT_Tbl(BaseOxmlElement):
         return len(self.tblGrid.gridCol_lst)
 
     _layout_markers = (qn("w:gridSpan"), qn("w:vMerge"))
-    _ragged = etree.XPath("./w:tr[count(w:tc) != $width]", namespaces=nsmap)
-    _spans = etree.XPath("./w:tr/w:tc/w:tcPr[1]/w:gridSpan[1]", namespaces=nsmap)
-    _merges = etree.XPath("./w:tr/w:tc/w:tcPr[1]/w:vMerge[1]", namespaces=nsmap)
-    _tc_at = etree.XPath("(./w:tr/w:tc)[$pos]", namespaces=nsmap)
-    _physical_cells = etree.XPath("./w:tr/w:tc", namespaces=nsmap)
-
-    _exceptions = etree.XPath(
-        "./w:tr[count(w:tc) != $width or w:tc/w:tcPr/w:gridSpan or w:tc/w:tcPr/w:vMerge]",
-        namespaces=nsmap,
-    )
 
     def layout_types_match(self) -> bool:
         """Check that current proxies agree with the XML tags the fast paths use.
@@ -237,7 +247,7 @@ class CT_Tbl(BaseOxmlElement):
         rows = self.iterchildren(qn("w:tr"))
         if not all(map(is_, map(type, rows), repeat(CT_Row))):
             return None
-        cells: list[CT_Tc] = self._physical_cells(self)
+        cells: list[CT_Tc] = _cell_xpath.physical_cells(self)
         if not all(map(is_, map(type, cells), repeat(CT_Tc))):
             return None
         # The filtered iterator checks property proxies without separate child
@@ -257,13 +267,13 @@ class CT_Tbl(BaseOxmlElement):
         # A foreign marker subclass can disappear without an XML edit.
         # Never cache a value obtained through such a proxy.
         if has_marker and (
-            any(type(m) is not CT_DecimalNumber for m in self._spans(self))
-            or any(type(m) is not CT_VMerge for m in self._merges(self))
+            any(type(m) is not CT_DecimalNumber for m in _cell_xpath.spans(self))
+            or any(type(m) is not CT_VMerge for m in _cell_xpath.merges(self))
         ):
             # A class mismatch is transient. Signal the caller to retry on
             # the next read instead of caching this as a ragged grid.
             raise TypeError("nonstandard table marker class")
-        find_exceptions = self._exceptions if has_marker else self._ragged
+        find_exceptions = _cell_xpath.exceptions if has_marker else _cell_xpath.ragged
         exceptions = set(find_exceptions(self, width=width))
         rows: list[CT_Row | tuple[CT_Tc, ...]] = []
         for tr in self.tr_lst:
@@ -306,18 +316,18 @@ class CT_Tbl(BaseOxmlElement):
             and idx >= 0
             and next(self.iter(*self._layout_markers), None) is None
         ):
-            return self._tc_at(self, pos=idx + 1)[0]
+            return _cell_xpath.tc_at(self, pos=idx + 1)[0]
 
         # Only the first property container and first marker affect accessors.
         # Read marker values through the same descriptors as Table._cells.
         widths: dict[CT_Tc, int] = {}
         continuing: set[CT_Tc] = set()
-        for marker in self._spans(self):
+        for marker in _cell_xpath.spans(self):
             if type(marker) is not CT_DecimalNumber:
                 return None
             tc = marker.getparent().getparent()
             widths[tc] = marker.val
-        for marker in self._merges(self):
+        for marker in _cell_xpath.merges(self):
             if type(marker) is not CT_VMerge:
                 return None
             tc = marker.getparent().getparent()
